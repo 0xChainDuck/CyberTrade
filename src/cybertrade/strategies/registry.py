@@ -5,6 +5,7 @@ from cybertrade.strategies.divergence import (
     RsiBearishDivergenceStrategy,
     RsiBullishAccumulationStrategy,
 )
+from cybertrade.strategies.macd_kdj import MacdKdjResonanceStrategy
 from cybertrade.strategies.oi import OiAnomalyStrategy
 from cybertrade.strategies.trend import MaPullbackLongStrategy
 
@@ -12,6 +13,7 @@ STRATEGIES: dict[str, type[Strategy]] = {
     "rsi_bearish_divergence": RsiBearishDivergenceStrategy,
     "rsi_bullish_accumulation": RsiBullishAccumulationStrategy,
     "ma_pullback_long": MaPullbackLongStrategy,
+    "macd_kdj_resonance": MacdKdjResonanceStrategy,
     "oi_anomaly": OiAnomalyStrategy,
 }
 

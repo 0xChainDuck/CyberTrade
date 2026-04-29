@@ -44,6 +44,21 @@ def macd(
     return pd.DataFrame({"macd_dif": dif, "macd_dea": dea, "macd_hist": hist}, index=series.index)
 
 
+def kdj(
+    frame: pd.DataFrame,
+    period: int = 9,
+    k_smoothing: int = 3,
+    d_smoothing: int = 3,
+) -> pd.DataFrame:
+    low_min = frame["low"].rolling(window=period, min_periods=period).min()
+    high_max = frame["high"].rolling(window=period, min_periods=period).max()
+    rsv = (frame["close"] - low_min) / (high_max - low_min).replace(0, pd.NA) * 100
+    k = rsv.ewm(alpha=1 / k_smoothing, adjust=False, min_periods=k_smoothing).mean()
+    d = k.ewm(alpha=1 / d_smoothing, adjust=False, min_periods=d_smoothing).mean()
+    j = 3 * k - 2 * d
+    return pd.DataFrame({"kdj_k": k, "kdj_d": d, "kdj_j": j}, index=frame.index)
+
+
 def adx(frame: pd.DataFrame, period: int = 14) -> pd.Series:
     high = frame["high"]
     low = frame["low"]

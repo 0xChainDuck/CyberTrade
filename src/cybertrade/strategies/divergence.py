@@ -6,6 +6,7 @@ import pandas as pd
 
 from cybertrade.indicators import adx, atr, ema, macd, moving_average, rsi
 from cybertrade.strategies.base import Strategy
+from cybertrade.structure import WavePoint, WaveStructure, parse_wave_structure
 from cybertrade.types import Signal, SignalSide, StrategyContext
 
 
@@ -193,6 +194,46 @@ def _merge_recent_candidate(peaks: list[Peak], candidate: Peak | None) -> list[P
         return peaks
     without_same_peak = [peak for peak in peaks if peak.price_index != candidate.price_index]
     return sorted([*without_same_peak, candidate], key=lambda peak: peak.price_index)
+
+
+def _merge_nearby_peak_clusters(frame: pd.DataFrame, peaks: list[Peak], cluster_bars: int) -> list[Peak]:
+    if cluster_bars <= 0 or not peaks:
+        return peaks
+    clusters: list[list[Peak]] = []
+    for peak in sorted(peaks, key=lambda item: item.price_index):
+        if clusters and peak.price_index - clusters[-1][-1].price_index <= cluster_bars:
+            clusters[-1].append(peak)
+        else:
+            clusters.append([peak])
+
+    merged: list[Peak] = []
+    for cluster in clusters:
+        if len(cluster) == 1:
+            merged.append(cluster[0])
+            continue
+        start = min(peak.start for peak in cluster)
+        end = max(peak.end for peak in cluster)
+        region = frame.iloc[start : end + 1]
+        high_label = region["high"].idxmax()
+        close_label = region["close"].idxmax()
+        high_index = frame.index.get_loc(high_label)
+        close_high_index = frame.index.get_loc(close_label)
+        merged.append(
+            Peak(
+                start=start,
+                end=end,
+                price_index=high_index,
+                price_high=float(frame["high"].iloc[high_index]),
+                price_bar_rsi=float(frame["rsi"].iloc[high_index]),
+                price_bar_volume=float(frame["volume"].iloc[high_index]),
+                rsi_high=float(region["rsi"].max()),
+                volume_high=float(region["volume"].max()),
+                close_high=float(region["close"].max()),
+                close_high_index=close_high_index,
+                close_high_rsi=float(frame["rsi"].iloc[close_high_index]),
+            )
+        )
+    return merged
 
 
 def _prior_momentum_reference(
@@ -1207,27 +1248,19 @@ class RsiBearishDivergenceStrategy(Strategy):
         frame["rsi"] = rsi(frame["close"], int(params["rsi_length"]))
         frame["atr"] = atr(frame, int(params["atr_length"]))
         frame["volume_ma"] = moving_average(frame["volume"], int(params["volume_ma_length"]))
+        frame = frame.join(macd(frame["close"]))
 
-        peaks = _find_price_peaks(
+        structure = parse_wave_structure(
             frame,
-            peak_window=int(params["pivot_left"]),
-            merge_bars=int(params["peak_merge_bars"]),
+            reversal_atr=float(params["wave_reversal_atr"]),
+            min_leg_bars=int(params["wave_min_leg_bars"]),
+            min_uptrend_highs=int(params["min_wave_tops"]),
         )
         latest_index = len(frame) - 1
-        peaks = [
-            peak
-            for peak in peaks
-            if peak.price_index <= latest_index - int(params["pivot_right"])
-        ]
-        live_candidate = self._close_breakout_candidate(frame, peaks, params)
-        peaks = _merge_recent_candidate(peaks, live_candidate)
-        if len(peaks) < 2:
-            return []
-
-        setup = self._latest_setup(frame, peaks, params)
+        setup = self._latest_wave_structure_setup(frame, structure, params)
         if setup is None:
             return []
-        previous_peak, current_peak, trend_start, trend_return, volume_ratio = setup
+        previous_peak, current_peak, trend_start, trend_return, volume_ratio, setup_kind, setup_metrics = setup
         setup_id = f"{frame.index[current_peak.price_index]}"
         if (context.symbol, context.timeframe, setup_id) in self._traded_setups:
             return []
@@ -1240,16 +1273,18 @@ class RsiBearishDivergenceStrategy(Strategy):
 
         self._traded_setups.add((context.symbol, context.timeframe, setup_id))
         self._last_signal_time[(context.symbol, context.timeframe, setup_id)] = pd.Timestamp(frame.index[-1])
-        rsi_drop = previous_peak.rsi_high - current_peak.rsi_high
+        rsi_change = float(setup_metrics["rsi_change"])
+        momentum_gap = float(setup_metrics["momentum_gap"])
         confidence = min(
             0.92,
             0.58
             + min(trend_return, 0.8) * 0.18
-            + min(rsi_drop, 25) / 100
+            + min(momentum_gap, 25) / 100
             + min(max(volume_ratio - 1, 0), 3) * 0.04,
         )
         metadata: dict[str, object] = {
             "divergence_kind": "trend_peak_rsi_divergence",
+            "setup_kind": setup_kind,
             "top_phase": "limit_short_plan",
             "trend_start_time": str(frame.index[trend_start]),
             "previous_peak_time": str(frame.index[previous_peak.price_index]),
@@ -1264,7 +1299,9 @@ class RsiBearishDivergenceStrategy(Strategy):
             "current_peak_rsi": current_peak.rsi_high,
             "previous_peak_close_high_rsi": previous_peak.close_high_rsi,
             "current_peak_close_high_rsi": current_peak.close_high_rsi,
-            "rsi_drop": rsi_drop,
+            "rsi_drop": previous_peak.rsi_high - current_peak.rsi_high,
+            "rsi_change": rsi_change,
+            "momentum_gap": momentum_gap,
             "trend_return": trend_return,
             "trend_volume_ratio": volume_ratio,
             "current_peak_age_bars": latest_index - current_peak.price_index,
@@ -1272,6 +1309,7 @@ class RsiBearishDivergenceStrategy(Strategy):
             "top_zone_high": current_peak.price_high,
             "failure_level": plan["entry_limit"],
             "confirmation_level": plan["entry_limit"],
+            **setup_metrics,
             **plan,
         }
         return [
@@ -1302,11 +1340,32 @@ class RsiBearishDivergenceStrategy(Strategy):
             "pivot_left": int(self.parameters.get("pivot_left", 4)),
             "pivot_right": int(self.parameters.get("pivot_right", 3)),
             "peak_merge_bars": int(self.parameters.get("peak_merge_bars", 2)),
+            "peak_cluster_bars": int(self.parameters.get("peak_cluster_bars", 5)),
+            "wave_peak_window": int(self.parameters.get("wave_peak_window", 4)),
+            "wave_confirm_bars": int(self.parameters.get("wave_confirm_bars", 2)),
+            "wave_merge_bars": int(self.parameters.get("wave_merge_bars", 1)),
+            "wave_reversal_atr": float(self.parameters.get("wave_reversal_atr", 1.6)),
+            "wave_min_leg_bars": int(self.parameters.get("wave_min_leg_bars", 3)),
+            "min_wave_tops": int(self.parameters.get("min_wave_tops", 3)),
             "min_pivot_distance": int(self.parameters.get("min_pivot_distance", 5)),
             "max_pivot_distance": int(self.parameters.get("max_pivot_distance", 80)),
             "min_price_higher_high": float(self.parameters.get("min_price_higher_high", 0.008)),
+            "max_rsi_rise": float(self.parameters.get("max_rsi_rise", 2.0)),
+            "max_rsi_price_efficiency": float(self.parameters.get("max_rsi_price_efficiency", 0.35)),
+            "max_dif_rise": float(self.parameters.get("max_dif_rise", 0.0)),
+            "max_dif_price_efficiency": float(self.parameters.get("max_dif_price_efficiency", 0.25)),
+            "near_wave_top_pct": float(self.parameters.get("near_wave_top_pct", 0.08)),
             "close_breakout_min_pct": float(self.parameters.get("close_breakout_min_pct", 0.0)),
             "record_peak_reset_bars": int(self.parameters.get("record_peak_reset_bars", 120)),
+            "enable_impulse_exhaustion": int(self.parameters.get("enable_impulse_exhaustion", 0)),
+            "impulse_rsi_lookback": int(self.parameters.get("impulse_rsi_lookback", 48)),
+            "impulse_min_rsi_peak_age": int(self.parameters.get("impulse_min_rsi_peak_age", 3)),
+            "impulse_min_rsi_peak": float(self.parameters.get("impulse_min_rsi_peak", 68)),
+            "impulse_min_rsi_fade": float(self.parameters.get("impulse_min_rsi_fade", 5)),
+            "impulse_min_price_gain_after_rsi_peak": float(
+                self.parameters.get("impulse_min_price_gain_after_rsi_peak", 0.04)
+            ),
+            "impulse_near_high_tolerance": float(self.parameters.get("impulse_near_high_tolerance", 0.01)),
             "rsi_length": int(self.parameters.get("rsi_length", 14)),
             "min_rsi_drop": float(self.parameters.get("min_rsi_drop", 3)),
             "min_first_peak_rsi": float(self.parameters.get("min_first_peak_rsi", 58)),
@@ -1356,12 +1415,111 @@ class RsiBearishDivergenceStrategy(Strategy):
             return None
         return _build_peak(frame, latest_index, int(params["pivot_left"]))
 
+    def _latest_wave_structure_setup(
+        self,
+        frame: pd.DataFrame,
+        structure: WaveStructure,
+        params: dict[str, int | float],
+    ) -> tuple[Peak, Peak, int, float, float, str, dict[str, float]] | None:
+        if not structure.is_uptrend or structure.previous_high is None or structure.latest_high is None:
+            return None
+        latest_index = len(frame) - 1
+        current_wave = structure.latest_high
+        previous_wave = structure.previous_high
+        if latest_index - current_wave.index > int(params["signal_age_bars"]):
+            return None
+        if current_wave.close < previous_wave.close * (
+            1 + float(params["min_price_higher_high"])
+        ):
+            return None
+        if frame["close"].iloc[-1] < current_wave.price * (1 - float(params["near_wave_top_pct"])):
+            return None
+
+        previous_peak = self._peak_from_wave_point(frame, previous_wave, params)
+        current_peak = self._peak_from_wave_point(frame, current_wave, params)
+        trend = self._trend_context(frame, current_wave.index, params)
+        if trend is None:
+            return None
+        metrics = self._wave_momentum_metrics(frame, previous_wave, current_wave, params)
+        if metrics is None:
+            return None
+        trend_start, trend_return, volume_ratio = trend
+        return (
+            previous_peak,
+            current_peak,
+            trend_start,
+            trend_return,
+            volume_ratio,
+            "wave_structure_momentum_weakness",
+            metrics,
+        )
+
+    def _peak_from_wave_point(
+        self,
+        frame: pd.DataFrame,
+        point: WavePoint,
+        params: dict[str, int | float],
+    ) -> Peak:
+        return _build_peak(frame, point.index, int(params["wave_peak_window"]))
+
+    def _wave_momentum_metrics(
+        self,
+        frame: pd.DataFrame,
+        previous_peak: WavePoint,
+        current_peak: WavePoint,
+        params: dict[str, int | float],
+    ) -> dict[str, float] | None:
+        distance = max(current_peak.index - previous_peak.index, 1)
+        price_gain_pct = current_peak.close / previous_peak.close - 1
+        if price_gain_pct < float(params["min_price_higher_high"]):
+            return None
+
+        previous_rsi = previous_peak.rsi
+        current_rsi = current_peak.rsi
+        previous_dif = previous_peak.dif
+        current_dif = current_peak.dif
+        if pd.isna(previous_dif) or pd.isna(current_dif):
+            return None
+
+        rsi_change = current_rsi - previous_rsi
+        dif_change = current_dif - previous_dif
+        rsi_price_efficiency = rsi_change / max(price_gain_pct * 100, 0.01)
+        dif_scale = max(abs(previous_dif), abs(current_dif), 0.000001)
+        dif_change_pct = dif_change / dif_scale
+        dif_price_efficiency = dif_change_pct / max(price_gain_pct, 0.0001)
+        rsi_weak = (
+            rsi_change <= float(params["max_rsi_rise"])
+            or rsi_price_efficiency <= float(params["max_rsi_price_efficiency"])
+        )
+        dif_weak = (
+            dif_change <= float(params["max_dif_rise"])
+            or dif_price_efficiency <= float(params["max_dif_price_efficiency"])
+        )
+        if not (rsi_weak or dif_weak):
+            return None
+        momentum_gap = max(price_gain_pct * 100 - max(rsi_change, 0), 0)
+        return {
+            "price_gain_pct": price_gain_pct,
+            "price_slope_pct_per_bar": price_gain_pct / distance,
+            "rsi_change": rsi_change,
+            "rsi_slope_points_per_bar": rsi_change / distance,
+            "rsi_price_efficiency": rsi_price_efficiency,
+            "previous_peak_dif": previous_dif,
+            "current_peak_dif": current_dif,
+            "dif_change": dif_change,
+            "dif_change_pct": dif_change_pct,
+            "dif_price_efficiency": dif_price_efficiency,
+            "momentum_gap": momentum_gap,
+            "rsi_weak": float(rsi_weak),
+            "dif_weak": float(dif_weak),
+        }
+
     def _latest_setup(
         self,
         frame: pd.DataFrame,
         peaks: list[Peak],
         params: dict[str, int | float],
-    ) -> tuple[Peak, Peak, int, float, float] | None:
+    ) -> tuple[Peak, Peak, int, float, float, str, dict[str, float]] | None:
         latest_index = len(frame) - 1
         for current_peak in reversed(peaks):
             if latest_index - current_peak.price_index > int(params["signal_age_bars"]):
@@ -1380,14 +1538,74 @@ class RsiBearishDivergenceStrategy(Strategy):
                 continue
             if previous_peak.rsi_high < float(params["min_first_peak_rsi"]):
                 continue
-            if current_peak.rsi_high > previous_peak.rsi_high - float(params["min_rsi_drop"]):
+            if self._slope_divergence_metrics(previous_peak, current_peak, params) is None:
                 continue
             trend = self._trend_context(frame, current_peak.price_index, params)
             if trend is None:
                 continue
             trend_start, trend_return, volume_ratio = trend
-            return previous_peak, current_peak, trend_start, trend_return, volume_ratio
+            return previous_peak, current_peak, trend_start, trend_return, volume_ratio, "peak_slope_divergence", {}
         return None
+
+    def _latest_impulse_exhaustion_setup(
+        self,
+        frame: pd.DataFrame,
+        params: dict[str, int | float],
+    ) -> tuple[Peak, Peak, int, float, float, str, dict[str, float]] | None:
+        lookback = int(params["impulse_rsi_lookback"])
+        min_age = int(params["impulse_min_rsi_peak_age"])
+        latest_index = len(frame) - 1
+        if latest_index < lookback or lookback <= min_age + 3:
+            return None
+        window_start = latest_index - lookback + 1
+        window = frame.iloc[window_start : latest_index + 1]
+        prior_rsi_window = frame.iloc[window_start : latest_index - min_age + 1]
+        if prior_rsi_window.empty:
+            return None
+
+        latest_close = float(frame["close"].iloc[-1])
+        recent_close_high = float(window["close"].max())
+        if latest_close < recent_close_high * (1 - float(params["impulse_near_high_tolerance"])):
+            return None
+
+        rsi_peak_label = prior_rsi_window["rsi"].idxmax()
+        rsi_peak_index = frame.index.get_loc(rsi_peak_label)
+        rsi_peak = float(frame["rsi"].iloc[rsi_peak_index])
+        current_rsi = float(frame["rsi"].iloc[-1])
+        if rsi_peak < float(params["impulse_min_rsi_peak"]):
+            return None
+        rsi_fade = rsi_peak - current_rsi
+        if rsi_fade < float(params["impulse_min_rsi_fade"]):
+            return None
+
+        rsi_peak_close = float(frame["close"].iloc[rsi_peak_index])
+        if rsi_peak_close <= 0:
+            return None
+        price_gain_after_rsi_peak = latest_close / rsi_peak_close - 1
+        if price_gain_after_rsi_peak < float(params["impulse_min_price_gain_after_rsi_peak"]):
+            return None
+
+        current_peak = _build_peak(frame, latest_index, int(params["pivot_left"]))
+        previous_peak = _build_peak(frame, rsi_peak_index, int(params["pivot_left"]))
+        trend = self._trend_context(frame, latest_index, params)
+        if trend is None:
+            return None
+        trend_start, trend_return, volume_ratio = trend
+        return (
+            previous_peak,
+            current_peak,
+            trend_start,
+            trend_return,
+            volume_ratio,
+            "impulse_rsi_exhaustion",
+            {
+                "impulse_rsi_peak": rsi_peak,
+                "impulse_current_rsi": current_rsi,
+                "impulse_rsi_fade": rsi_fade,
+                "impulse_price_gain_after_rsi_peak": price_gain_after_rsi_peak,
+                "impulse_rsi_peak_time": str(frame.index[rsi_peak_index]),
+            },
+        )
 
     def _record_peak_before(
         self,
@@ -1407,6 +1625,32 @@ class RsiBearishDivergenceStrategy(Strategy):
         if not candidates:
             return None
         return max(candidates, key=lambda peak: (peak.close_high, peak.rsi_high, peak.price_index))
+
+    def _slope_divergence_metrics(
+        self,
+        previous_peak: Peak,
+        current_peak: Peak,
+        params: dict[str, int | float],
+    ) -> dict[str, float] | None:
+        distance = max(current_peak.close_high_index - previous_peak.close_high_index, 1)
+        price_gain_pct = current_peak.close_high / previous_peak.close_high - 1
+        if price_gain_pct < float(params["min_price_higher_high"]):
+            return None
+        rsi_change = current_peak.rsi_high - previous_peak.rsi_high
+        price_slope_pct_per_bar = price_gain_pct / distance
+        rsi_slope_points_per_bar = rsi_change / distance
+        rsi_price_efficiency = rsi_change / max(price_gain_pct * 100, 0.01)
+        weak_absolute_rsi = rsi_change <= float(params["max_rsi_rise"])
+        weak_relative_rsi = rsi_price_efficiency <= float(params["max_rsi_price_efficiency"])
+        if not (weak_absolute_rsi or weak_relative_rsi):
+            return None
+        return {
+            "price_gain_pct": price_gain_pct,
+            "rsi_change": rsi_change,
+            "price_slope_pct_per_bar": price_slope_pct_per_bar,
+            "rsi_slope_points_per_bar": rsi_slope_points_per_bar,
+            "rsi_price_efficiency": rsi_price_efficiency,
+        }
 
     def _trend_context(
         self,

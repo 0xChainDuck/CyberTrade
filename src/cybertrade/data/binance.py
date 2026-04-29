@@ -63,7 +63,19 @@ class BinanceFuturesProvider(MarketDataProvider):
                 current = next_time
 
         if not frames:
-            return pd.DataFrame(columns=["open", "high", "low", "close", "volume", "quote_volume"])
+            return pd.DataFrame(
+                columns=[
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume",
+                    "quote_volume",
+                    "trades",
+                    "taker_buy_base",
+                    "taker_buy_quote",
+                ]
+            )
 
         result = pd.concat(frames).sort_index()
         result = result[~result.index.duplicated(keep="first")]
@@ -103,12 +115,33 @@ def _klines_to_frame(rows: list[list[Any]]) -> pd.DataFrame:
             "ignore",
         ],
     )
-    numeric_columns = ["open", "high", "low", "close", "volume", "quote_volume"]
+    numeric_columns = [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "quote_volume",
+        "trades",
+        "taker_buy_base",
+        "taker_buy_quote",
+    ]
     frame[numeric_columns] = frame[numeric_columns].astype(float)
     frame["timestamp"] = pd.to_datetime(frame["open_time"], unit="ms", utc=True)
     frame["close_time"] = pd.to_datetime(frame["close_time"], unit="ms", utc=True)
     return frame.set_index("timestamp")[
-        ["open", "high", "low", "close", "volume", "quote_volume", "close_time"]
+        [
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "quote_volume",
+            "trades",
+            "taker_buy_base",
+            "taker_buy_quote",
+            "close_time",
+        ]
     ]
 
 

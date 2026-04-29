@@ -42,8 +42,25 @@ src/cybertrade/
   indicators/     技术指标
   monitor/        实时扫描/监控
   notifications/  推送
+  research/       事件研究和统计
   strategies/     策略接口和示例策略
   types.py        领域模型
+```
+
+## 事件研究
+
+在把一个想法写成交易策略前，建议先用事件研究验证它是否有统计优势。比如“放量”“假突破”“长影线拒绝”“放量滞涨”这些现象，可以先统计事件出现后未来 N 根 K 线的收益、最大上冲和最大回撤。
+
+```bash
+cybertrade list-events
+cybertrade event-study --symbol SOLUSDT --timeframe 1h --start 2025-01-01 --end 2026-01-01 --event volume_spike --horizons 4,12,24,48
+cybertrade event-study --symbol ORCAUSDT --timeframe 4h --start 2025-01-01 --end 2026-01-01 --event failed_breakout --event-param lookback=30 --event-param min_break_pct=0.003
+```
+
+也可以用本地 CSV 离线复现：
+
+```bash
+cybertrade event-study --data examples/sample_ohlcv.csv --symbol BTCUSDT --timeframe 1h --event wick_rejection --horizons 3,6,12
 ```
 
 ## 添加新策略
@@ -84,9 +101,20 @@ class MyStrategy(Strategy):
 - `rsi_bearish_divergence`: 放量上涨趋势里的阶段顶背离；先确认一段持续放量上涨，再比较趋势内相邻山峰，价格新高但 RSI 峰值不新高时给反抽挂空计划
 - `rsi_bullish_accumulation`: RSI 底背离/吸筹观察示例
 - `ma_pullback_long`: 回踩均线追多示例
+- `macd_kdj_resonance`: MACD+KDJ 共振示例；按零轴附近金叉/死叉、KDJ 超买超卖和 J 值强弱区输出多空信号，默认用 ATR/百分比约束止损止盈
 - `oi_anomaly`: OI 异动抓庄示例
 
 这些策略先是保守启发式版本，方便跑通系统。后续可以逐步替换成你的交易细节：背离确认规则、量价过滤、山寨强弱、止盈止损、持仓管理、不同周期联动等。
+
+`macd_kdj_resonance` 常用参数：
+
+- `resonance_window`: 默认 `4`，允许 MACD/KDJ 在最近几根 K 内先后共振。
+- `require_fresh_cross`: 默认 `true`，当前 K 至少要有一个新交叉，避免重复刷信号。
+- `emit_watch_signals/emit_exit_signals`: 默认 `false`，用于减少回测信号噪音。
+- `min_stop_pct/max_stop_pct`: 默认 `0.008 / 0.035`，限制单笔价格止损距离。
+- `atr_stop_multiple`: 默认 `1.5`，用 ATR 限制山寨币过宽结构止损。
+- `entry_pullback_atr`: 默认 `0.15`，生成回踩挂单参考价；`--entry-mode limit` 时会使用。
+- `target_reward_r`: 默认 `2.0`，TP1 的 R 倍数。
 
 `rsi_bearish_divergence` 现在是简化的阶段顶部模型：
 
@@ -151,9 +179,9 @@ cybertrade backtest --symbol BTCUSDT --timeframe 1h --start 2026-01-01 --end 202
 
 ```bash
 cybertrade backtest --symbol 币安人生USDT --timeframe 4h --start 2026-04-06 --end 2026-4-28 --strategy rsi_bearish_divergence --warmup-bars 30 --leverage 3 --position-fraction 0.5 --entry-mode aggressive --target-number 1
-
 ```
-cybertrade backtest --symbol CHIPUSDT --timeframe 1h --start 2026-01-01 --end 2026-04-29 --strategy rsi_bearish_divergence --warmup-bars 80 --leverage 3 --position-fraction 0.5 --entry-mode limit --limit-order-bars 6 --target-number 1 --show-signals 10
+
+cybertrade backtest-mtf --symbol BSBUSDT --timeframe 1h --execution-timeframe 15m --start 2026-01-01 --end 2026-04-29 --strategy rsi_bearish_divergence --warmup-bars 80 --execution-warmup-bars 80 --leverage 3 --position-fraction 0.5 --entry-mode limit --limit-order-bars 6 --target-number 1 --show-signals 12
 
 更推荐用多周期回测：高周期只判断顶部背景，低周期确认下单。默认映射是 `1h -> 15m`、`4h -> 1h`、`1d -> 4h`：
 
@@ -161,7 +189,7 @@ cybertrade backtest --symbol CHIPUSDT --timeframe 1h --start 2026-01-01 --end 20
 cybertrade backtest-mtf --symbol BSBUSDT --timeframe 1h --start 2026-04-18 --end 2026-4-28 --strategy rsi_bearish_divergence --warmup-bars 30 --execution-warmup-bars 80 --leverage 3 --position-fraction 0.5 --entry-mode aggressive --target-number 1
 ```
 
-多周期模式里，1h/4h/1d 负责识别“收盘突破前高但 RSI 动能不足”的顶部 setup；真正 `SHORT` 交给低周期执行。比如 `1h -> 15m` 时，1h 给出顶背离背景后，15m 收出红线、上影回调线、RSI 回落或小结构转弱时才会入场。低周期如果已经跌离 setup 价格太远，会跳过不追空；默认 TP1 按约 3R 设计，止损放在低周期最近高点/高周期顶部区间附近并受杠杆风险上限约束。
+多周期模式里，1h/4h/1d 负责识别“收盘突破前高但 RSI 动能不足”的顶部 setup；真正 `SHORT` 交给低周期执行。比如 `1h -> 15m` 时，只交易置信度 `>= 0.8` 的 1h setup，并在 watch 后 1 小时内等待 15m 的 MACD DIF 值下降，或 MACD 出现空头交叉时开始挂空。低周期如果已经跌离 setup 价格太远，会跳过不追空；挂单价、止损和 TP 会按低周期 ATR%、近期振幅、成交量/quote volume 相对均值做自适应调整。
 
 想临时放宽/收紧策略参数，可以追加：
 
@@ -199,3 +227,6 @@ CYBERTRADE_TELEGRAM_CHAT_ID=123456789
 3. 把你的主观入场条件拆成可测试规则。
 4. 加入仓位、止损、移动止盈、最大回撤和冷却期。
 5. 模拟盘交易，再进入小资金实盘。
+
+
+cybertrade backtest --symbol APEUSDT --timeframe 1h --start 2025-01-01 --end 2026-01-01 --strategy macd_kdj_resonance --warmup-bars 100 --entry-mode aggressive --leverage 2 --position-fraction 0.5 --show-signals 5 --strategy-param kdj_oversold=30 --strategy-param kdj_overbought=70 --strategy-param target_reward_r=2.0 --strategy-param macd_zero_band_pct=0.005

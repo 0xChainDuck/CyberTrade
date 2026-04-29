@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import pandas as pd
+from pytest import MonkeyPatch
 
 from cybertrade.strategies import build_strategy, list_strategies
 from cybertrade.strategies.divergence import RsiBearishDivergenceStrategy
+from cybertrade.strategies.macd_kdj import MacdKdjResonanceStrategy
 from cybertrade.types import SignalSide, StrategyContext
 
 
@@ -79,6 +81,9 @@ def _top_strategy(**overrides: object) -> RsiBearishDivergenceStrategy:
         "lookback": 80,
         "pivot_left": 3,
         "pivot_right": 3,
+        "wave_peak_window": 3,
+        "wave_confirm_bars": 3,
+        "min_wave_tops": 2,
         "min_pivot_distance": 8,
         "max_pivot_distance": 60,
         "min_first_peak_rsi": 55,
@@ -133,3 +138,65 @@ def test_bearish_divergence_requires_volume_stall_for_high_score() -> None:
     signals = strategy.evaluate(StrategyContext(symbol="BTCUSDT", timeframe="1h", frame=frame.iloc[:120]))
 
     assert signals == []
+
+
+def test_macd_kdj_resonance_emits_long_signal(monkeypatch: MonkeyPatch) -> None:
+    frame = _frame(90)
+    index = frame.index
+    macd_frame = pd.DataFrame(
+        {
+            "macd_dif": [0.1] * 88 + [0.1, 0.3],
+            "macd_dea": [0.2] * 90,
+            "macd_hist": [-0.1] * 89 + [0.1],
+        },
+        index=index,
+    )
+    kdj_frame = pd.DataFrame(
+        {
+            "kdj_k": [30.0] * 88 + [10.0, 18.0],
+            "kdj_d": [30.0] * 88 + [15.0, 14.0],
+            "kdj_j": [30.0] * 89 + [10.0],
+        },
+        index=index,
+    )
+    monkeypatch.setattr("cybertrade.strategies.macd_kdj.macd", lambda *args, **kwargs: macd_frame)
+    monkeypatch.setattr("cybertrade.strategies.macd_kdj.kdj", lambda *args, **kwargs: kdj_frame)
+
+    strategy = MacdKdjResonanceStrategy(min_bars=80)
+    signals = strategy.evaluate(StrategyContext(symbol="BTCUSDT", timeframe="1h", frame=frame))
+
+    assert len(signals) == 1
+    assert signals[0].side == SignalSide.LONG
+    assert signals[0].metadata["stop_loss"] < signals[0].price
+    assert signals[0].metadata["take_profit_1"] > signals[0].price
+
+
+def test_macd_kdj_resonance_emits_short_signal(monkeypatch: MonkeyPatch) -> None:
+    frame = _frame(90)
+    index = frame.index
+    macd_frame = pd.DataFrame(
+        {
+            "macd_dif": [-0.2] * 88 + [-0.1, -0.3],
+            "macd_dea": [-0.2] * 90,
+            "macd_hist": [0.1] * 89 + [-0.1],
+        },
+        index=index,
+    )
+    kdj_frame = pd.DataFrame(
+        {
+            "kdj_k": [70.0] * 88 + [90.0, 82.0],
+            "kdj_d": [70.0] * 88 + [85.0, 86.0],
+            "kdj_j": [70.0] * 89 + [90.0],
+        },
+        index=index,
+    )
+    monkeypatch.setattr("cybertrade.strategies.macd_kdj.macd", lambda *args, **kwargs: macd_frame)
+    monkeypatch.setattr("cybertrade.strategies.macd_kdj.kdj", lambda *args, **kwargs: kdj_frame)
+
+    strategy = MacdKdjResonanceStrategy(min_bars=80)
+    signals = strategy.evaluate(StrategyContext(symbol="BTCUSDT", timeframe="1h", frame=frame))
+
+    assert len(signals) == 1
+    assert signals[0].side == SignalSide.SHORT
+    assert signals[0].metadata["stop_loss"] > signals[0].price
+    assert signals[0].metadata["take_profit_1"] < signals[0].price

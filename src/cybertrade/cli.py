@@ -14,6 +14,7 @@ from cybertrade.config import get_settings
 from cybertrade.data import BinanceFuturesProvider, CsvMarketDataProvider
 from cybertrade.monitor import MonitorService
 from cybertrade.notifications import ConsoleNotifier, TelegramNotifier, WebhookNotifier
+from cybertrade.research import list_event_definitions, run_event_study
 from cybertrade.strategies import build_strategy, list_strategies
 from cybertrade.types import MarketSubscription, Signal, Trade
 
@@ -43,6 +44,25 @@ def _parse_strategy_params(items: list[str] | None) -> dict[str, object]:
             raise typer.BadParameter("--strategy-param key cannot be empty.")
         params[key] = _coerce_strategy_param(value)
     return params
+
+
+def _parse_key_value_params(items: list[str] | None) -> dict[str, object]:
+    return _parse_strategy_params(items)
+
+
+def _parse_horizons(value: str) -> list[int]:
+    horizons: list[int] = []
+    for item in value.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        horizon = int(item)
+        if horizon <= 0:
+            raise typer.BadParameter("--horizons values must be positive integers.")
+        horizons.append(horizon)
+    if not horizons:
+        raise typer.BadParameter("--horizons must contain at least one positive integer.")
+    return horizons
 
 
 def _default_execution_timeframe(timeframe: str) -> str:
@@ -116,7 +136,7 @@ def _print_signal_and_trade_tables(
                     f"{signal.metadata['reward_r_2']:.2f}",
                 )
             console.print(plan_table)
-    if trades:
+    if show_signals and trades:
         trade_table = Table(title=f"Latest {min(show_signals, len(trades))} Trades")
         trade_table.add_column("Entry Time")
         trade_table.add_column("Side")
@@ -148,6 +168,103 @@ def list_strategy_command() -> None:
     for strategy in list_strategies():
         table.add_row(strategy)
     console.print(table)
+
+
+@app.command("list-events")
+def list_events_command() -> None:
+    table = Table(title="Available Research Events")
+    table.add_column("Name")
+    table.add_column("Description")
+    table.add_column("Default Parameters")
+    for definition in list_event_definitions():
+        params = ", ".join(f"{key}={value}" for key, value in definition.parameters.items())
+        table.add_row(definition.name, definition.description, params)
+    console.print(table)
+
+
+@app.command("event-study")
+def event_study(
+    event: str = typer.Option(..., help="Research event name. Use list-events to inspect options."),
+    data: Path | None = typer.Option(None, exists=True, readable=True, help="Optional CSV file."),
+    symbol: str = typer.Option("BTCUSDT", help="Trading symbol."),
+    timeframe: str = typer.Option("1h", help="Timeframe label."),
+    start: datetime | None = typer.Option(None, help="Start time, for example 2025-01-01."),
+    end: datetime | None = typer.Option(None, help="End time, for example 2025-06-01."),
+    horizons: str = typer.Option("4,12,24,48", help="Forward horizons in bars, comma-separated."),
+    limit: int = typer.Option(1_000_000, min=100, help="CSV bars to load when --data is used."),
+    event_param: list[str] | None = typer.Option(
+        None,
+        "--event-param",
+        help="Override event parameter, for example --event-param min_zscore=2.5.",
+    ),
+) -> None:
+    async def _run() -> None:
+        if data:
+            provider = CsvMarketDataProvider(data)
+            frame = await provider.fetch_ohlcv(symbol, timeframe, limit=limit)
+            if start and end:
+                frame = frame.loc[(frame.index >= start) & (frame.index <= end)]
+        else:
+            if start is None or end is None:
+                raise typer.BadParameter("When --data is not provided, both --start and --end are required.")
+            provider = BinanceFuturesProvider(get_settings())
+            try:
+                frame = await provider.fetch_ohlcv_range(symbol, timeframe, start, end)
+            except ImportError as exc:
+                raise typer.BadParameter(
+                    "Your environment uses a SOCKS proxy, but SOCKS support is not installed. "
+                    "Run: python3 -m pip install -e '.[dev]'"
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise typer.BadParameter(
+                    f"Failed to fetch Binance Futures data: {exc}. "
+                    "Check your network, proxy, or CYBERTRADE_BINANCE_BASE_URL."
+                ) from exc
+
+        if frame.empty:
+            raise typer.BadParameter("No OHLCV data found for this symbol/timeframe/date range.")
+
+        parsed_horizons = _parse_horizons(horizons)
+        events, summaries = run_event_study(
+            frame,
+            event,
+            parsed_horizons,
+            **_parse_key_value_params(event_param),
+        )
+
+        table = Table(title=f"Event Study {symbol} {timeframe} {event}")
+        table.add_column("Horizon")
+        table.add_column("Samples")
+        table.add_column("Win Rate")
+        table.add_column("Mean")
+        table.add_column("Median")
+        table.add_column("Mean Max Up")
+        table.add_column("Mean Max Down")
+        table.add_column("Payoff")
+        for summary in summaries:
+            table.add_row(
+                str(summary.horizon),
+                str(summary.samples),
+                f"{summary.win_rate:.2%}",
+                f"{summary.mean_return:.2%}",
+                f"{summary.median_return:.2%}",
+                f"{summary.mean_max_up:.2%}",
+                f"{summary.mean_max_down:.2%}",
+                f"{summary.payoff_ratio:.2f}",
+            )
+        console.print(table)
+
+        meta_table = Table(title="Study Metadata")
+        meta_table.add_column("Metric")
+        meta_table.add_column("Value")
+        meta_table.add_row("Events", str(len(events)))
+        meta_table.add_row("Bars", str(len(frame)))
+        meta_table.add_row("From", str(frame.index[0]))
+        meta_table.add_row("To", str(frame.index[-1]))
+        meta_table.add_row("Params", str(_parse_key_value_params(event_param)))
+        console.print(meta_table)
+
+    asyncio.run(_run())
 
 
 @app.command()
@@ -274,7 +391,7 @@ def backtest(
                         f"{signal.metadata['reward_r_2']:.2f}",
                     )
                 console.print(plan_table)
-        if result.trades:
+        if show_signals and result.trades:
             trade_table = Table(title=f"Latest {min(show_signals, len(result.trades))} Trades")
             trade_table.add_column("Entry Time")
             trade_table.add_column("Side")

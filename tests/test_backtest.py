@@ -142,7 +142,7 @@ class TopSetupStrategy(Strategy):
                 timeframe=context.timeframe,
                 side=SignalSide.WATCH,
                 reason="higher timeframe top setup",
-                confidence=0.7,
+                confidence=0.85,
                 price=float(context.frame["close"].iloc[-1]),
                 timestamp=context.frame.index[-1].to_pydatetime(),
                 metadata={
@@ -169,7 +169,7 @@ def test_multi_timeframe_backtest_waits_for_execution_trigger() -> None:
         index=setup_index,
     )
     execution_index = pd.date_range("2026-01-01", periods=80, freq="15min", tz="UTC")
-    execution_close = pd.Series([105.0] * 45 + [104.0, 103.0, 101.0, 98.0, 96.0] + [94.0] * 30, index=execution_index)
+    execution_close = pd.Series([105.0] * 40 + [104.0, 103.0, 101.0, 98.0, 96.0] + [94.0] * 35, index=execution_index)
     execution_frame = pd.DataFrame(
         {
             "open": execution_close.shift().fillna(execution_close.iloc[0]),
